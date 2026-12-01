@@ -1,70 +1,97 @@
-// Entry writer for the make.fun "Cat Hotel Review: One Line, No Mercy" bounty.
-// Reads the one-line entry shipped beside this file, checks it against
-// the competition gate, and copies it byte-for-byte into the output dir.
+// Cat Hotel Review: One Line, No Mercy — entry writer.
 //
-// Gate (from the kit rules): /output/entry.txt must be UTF-8 text of
-// 1 to 159 characters, not only whitespace, and a single line.
+// The job is small on purpose: take the one-line hotel review kept
+// in entry.txt beside this file, audit it against the competition
+// gate, and deliver those exact bytes to $MAKEFUN_OUTPUT_DIR/entry.txt
+// (default /output). The delivered file is read back and compared
+// byte for byte, so a truncated or altered write is caught here
+// instead of reaching the judge.
+//
+// Gate, from the competition kit: /output/entry.txt must be UTF-8
+// text of 1 to 159 characters, a single line, and not only
+// whitespace. A trailing newline in the shipped file is line
+// furniture, not review text: the audit runs on the line without
+// it, while the bytes delivered keep it, exactly as shipped.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_CHARS = 159;
+const CHAR_CEILING = 159;
 
-// The entry lives next to this script, so the program works no matter
-// which directory it is launched from.
-const here = dirname(fileURLToPath(import.meta.url));
-const sourcePath = join(here, "entry.txt");
+const baseDir = dirname(fileURLToPath(import.meta.url));
+const shippedPath = join(baseDir, "entry.txt");
 
-// The grader sets MAKEFUN_OUTPUT_DIR; fall back to /output.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const outPath = join(outDir, "entry.txt");
-
-function fail(message) {
-  console.error(`error: ${message}`);
+function die(problems: string[]): never {
+  for (const problem of problems) {
+    console.error(`cat-hotel-review: ${problem}`);
+  }
   process.exit(1);
 }
 
-// 1. Load the shipped entry as raw bytes, so nothing is re-encoded.
-let raw;
-try {
-  raw = readFileSync(sourcePath);
-} catch (err) {
-  fail(`cannot read ${sourcePath}: ${err.code ?? err.message}`);
+function fetchEntry(): Buffer {
+  try {
+    return readFileSync(shippedPath);
+  } catch (caught) {
+    die([`cannot read ${shippedPath}: ${(caught as Error).message}`]);
+  }
 }
 
-// 2. Decode as UTF-8 and check the gate. Invalid UTF-8 would be silently
-//    replaced by the decoder, so re-encode and compare to catch it: the
-//    gate requires real UTF-8 text, not a lossy approximation.
-const text = raw.toString("utf8");
-if (!Buffer.from(text, "utf8").equals(raw)) {
-  fail("entry.txt is not valid UTF-8");
+function auditLine(raw: Buffer): string {
+  let decoded: string;
+  try {
+    // fatal:true turns invalid UTF-8 into an error instead of
+    // quietly swapping in replacement characters.
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    die(["entry.txt is not valid UTF-8"]);
+  }
+  const review = decoded!.replace(/\r\n$/, "").replace(/\n$/, "");
+
+  // Collect every problem first, then report them together, so a
+  // bad entry fails with the full story instead of one complaint
+  // at a time.
+  const problems: string[] = [];
+  const glyphs = [...review];
+  if (glyphs.length < 1 || glyphs.length > CHAR_CEILING) {
+    problems.push(
+      `entry is ${glyphs.length} characters, must be 1 to ${CHAR_CEILING}`,
+    );
+  }
+  if (review.trim().length === 0) {
+    problems.push("entry is only whitespace");
+  }
+  if (/[\r\n]/.test(review)) {
+    problems.push("entry must be a single line");
+  }
+  if (review !== review.trim()) {
+    problems.push("entry must not start or end with whitespace");
+  }
+  for (const glyph of glyphs) {
+    const code = glyph.codePointAt(0)!;
+    if (code < 0x20 || code === 0x7f) {
+      problems.push("entry must not contain control characters");
+      break;
+    }
+  }
+  if (problems.length > 0) die(problems);
+  return review;
 }
 
-// A trailing line ending is part of the file on disk but not part of the
-// line itself, so it is set aside for the checks below and kept in the
-// bytes we write out.
-const line = text.replace(/\r?\n$/, "");
-const chars = [...line];
-
-if (chars.length < 1 || chars.length > MAX_CHARS) {
-  fail(`entry is ${chars.length} characters, must be 1 to ${MAX_CHARS}`);
-}
-if (line.trim().length === 0) {
-  fail("entry is only whitespace");
-}
-if (line.includes("\n") || line.includes("\r")) {
-  fail("entry must be a single line");
+function deliver(raw: Buffer, review: string): void {
+  const outFolder = (process.env.MAKEFUN_OUTPUT_DIR ?? "").trim() || "/output";
+  mkdirSync(outFolder, { recursive: true });
+  const destination = join(outFolder, "entry.txt");
+  writeFileSync(destination, raw);
+  const echoed = readFileSync(destination);
+  if (!echoed.equals(raw)) {
+    die(["published output does not match the shipped entry"]);
+  }
+  console.log(
+    `wrote ${raw.length} bytes (${[...review].length} characters) to ${destination}`,
+  );
 }
 
-// 3. Write the entry out, creating the output directory if needed.
-mkdirSync(outDir, { recursive: true });
-writeFileSync(outPath, raw);
-
-// 4. Read the output back and confirm it matches byte for byte.
-const written = readFileSync(outPath);
-if (!written.equals(raw)) {
-  fail("output file differs from entry.txt after writing");
-}
-
-console.log(`wrote ${raw.length} bytes (${chars.length} characters) to ${outPath}`);
+const shipped = fetchEntry();
+const review = auditLine(shipped);
+deliver(shipped, review);
